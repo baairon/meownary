@@ -38,6 +38,12 @@ The first release.
   appear, and leave a Mach-O copy cleanly unsigned. PE imports are checked to
   come through unchanged. Names found but kept, in code, linkage, URLs or
   registry keys, are reported with their own skip reasons.
+- **Verification**: deep mode protects every import lookup and address
+  table, regular and delay, in RVA and VA form, and a resource fork's
+  structure, and fails a copy that edits them. Credit audits read UTF-16 in
+  both byte orders. ZIP, tar and tar.gz entries of every format get the same
+  plan, checks and audit as a standalone file, and a deep sweep past 500,000
+  candidates reports incomplete coverage.
 - **Deattribution policies**: `meownary deattribute` takes identity rules from
   `--rules`, verifies copies under `--verify strict` or `--verify protected`,
   and reports coverage and residual matches.
@@ -61,10 +67,15 @@ The first release.
 - **Interactive view**: `meownary <path>` opens a terminal view over a
   streaming scan, one folder at a time with its subfolders first, each folder
   showing its own progress, file count and findings, with details, buckets,
-  bulk actions, and undo. Plans, copies, scrubs, deletes and undo run off the
-  input thread behind a rainbow progress bar naming the file in work, and `esc`
-  stops after the current file. The picker browses with the same keys and reads
-  folders in the background.
+  bulk actions, and undo. The header carries the removable, alert, warn and
+  notice counts, findings sit under a header per severity, and the peek names
+  the highlighted finding's severity, confidence and id. Each deattributed
+  copy shows its verification, skipped files are summed up by reason, and
+  `u` previews the newest undo group before `y` reverts it. Plans, copies,
+  scrubs, deletes and undo run off the input thread behind a rainbow progress
+  bar naming the file in work, and `esc` stops after the current file. The
+  picker browses with the same keys, reads folders in the background, and
+  keeps recent picks and places as a numbered jump group.
 - **Headless scan**: `meownary scan` streams results in a stable order, with one
   line per file, aligned finding rows, a summary line, severity color on a
   terminal (respecting `NO_COLOR` and `--no-color`), and a progress counter on

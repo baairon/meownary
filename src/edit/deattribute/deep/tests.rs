@@ -311,6 +311,96 @@ fn deep_pe_learns_repeated_third_party_labels_and_license_symbols() {
     }
 }
 
+/// [`pe_fixture`] with a delay-import directory (index 13) naming
+/// `NovaFlowDelay.dll` and importing `NovaFlowDelayed`, in the RVA form
+/// (attributes bit 0 set) or the old form whose pointers are virtual
+/// addresses at image base 0x40_0000. The descriptor sits at RVA 0x1700
+/// (file 0x900), the name at 0x1740 (0x940), the name table at 0x1760
+/// (0x960) and the hint/name record at 0x1780 (0x980).
+fn delay_import_fixture(va_form: bool) -> Vec<u8> {
+    const BASE: u64 = 0x40_0000;
+    let mut b = pe_fixture(0x1234);
+    put_u64(&mut b, OPT + 24, BASE);
+    put_u32(&mut b, OPT + 112 + 13 * 8, 0x1700);
+    put_u32(&mut b, OPT + 112 + 13 * 8 + 4, 64);
+    let at = |rva: u32| if va_form { rva + BASE as u32 } else { rva };
+    put_u32(&mut b, 0x900, u32::from(!va_form));
+    put_u32(&mut b, 0x904, at(0x1740));
+    put_u32(&mut b, 0x90c, at(0x1770));
+    put_u32(&mut b, 0x910, at(0x1760));
+    put(&mut b, 0x940, b"NovaFlowDelay.dll\0");
+    put_u64(&mut b, 0x960, u64::from(at(0x1780)));
+    put_u64(&mut b, 0x970, u64::from(at(0x1780)));
+    put(&mut b, 0x982, b"NovaFlowDelayed\0");
+    b
+}
+
+#[test]
+fn delay_import_names_survive_a_deep_sweep_in_either_form() {
+    for va_form in [false, true] {
+        let source = delay_import_fixture(va_form);
+        let out = deattribute_bytes_mode("x.dll", &source, Mode::Deep);
+        let bytes = out.bytes.expect("deep copy");
+        assert!(
+            has(&bytes[0x940..0x960], b"NovaFlowDelay.dll"),
+            "va_form={va_form}: the loader resolves this name"
+        );
+        assert!(
+            has(&bytes[0x980..0x9a0], b"NovaFlowDelayed"),
+            "va_form={va_form}: and this one"
+        );
+        assert!(
+            !out.skipped.contains(&Reason::MalformedMetadata),
+            "va_form={va_form}: {:?}",
+            out.skipped
+        );
+        assert!(
+            !has(&bytes[0x300..0x800], b"NovaFlow"),
+            "the rest is cleaned"
+        );
+    }
+}
+
+#[test]
+fn import_verification_detects_a_damaged_va_form_delay_import_name() {
+    let source = delay_import_fixture(true);
+    let mut copy = source.clone();
+    copy[0x940..0x952].copy_from_slice(b"Core.dll\0         ");
+    assert!(!pe::imports_unchanged(
+        &SliceView::new("before", &source),
+        &SliceView::new("after", &copy)
+    ));
+    let mut copy = source.clone();
+    copy[0x982..0x992].copy_from_slice(b"Delayed\0        ");
+    assert!(!pe::imports_unchanged(
+        &SliceView::new("before", &source),
+        &SliceView::new("after", &copy)
+    ));
+    assert!(pe::imports_unchanged(
+        &SliceView::new("before", &source),
+        &SliceView::new("after", &source)
+    ));
+}
+
+#[test]
+fn a_va_form_delay_import_outside_the_image_leaves_the_copy_unverified() {
+    let mut source = delay_import_fixture(true);
+    // A name pointer below the image base cannot be an address inside it.
+    put_u32(&mut source, 0x904, 0x10);
+    let out = deattribute_bytes_mode("x.dll", &source, Mode::Deep);
+    assert!(
+        out.skipped.contains(&Reason::MalformedMetadata),
+        "{:?}",
+        out.skipped
+    );
+    let bytes = out.bytes.expect("the rest is still cleaned");
+    assert_eq!(
+        &bytes[..2],
+        b"MZ",
+        "offset 0 was neither protected nor touched"
+    );
+}
+
 #[test]
 fn import_verification_detects_a_damaged_system_dll_name() {
     let source = pe_fixture(0x1234);
@@ -724,7 +814,7 @@ fn find(hay: &[u8], needle: &[u8]) -> usize {
 fn spaces(n: usize) -> String {
     " ".repeat(n)
 }
-fn pstr(text: &[u8]) -> Vec<u8> {
+pub(crate) fn pstr(text: &[u8]) -> Vec<u8> {
     let mut v = vec![text.len() as u8];
     v.extend_from_slice(text);
     v
@@ -847,6 +937,29 @@ fn the_longest_string_across_a_window_edge_is_read_once_and_whole() {
             encoding: Encoding::Utf16,
         }]
     );
+    assert!(skipped.is_empty());
+}
+
+#[test]
+fn string_discovery_stops_at_the_candidate_cap() {
+    let mut data = Vec::new();
+    for i in 0..64 {
+        data.extend_from_slice(format!("string number {i:03}\0").as_bytes());
+    }
+    let view = SliceView::new("blob.bin", &data);
+    let mut skipped = Vec::new();
+    let hits = region_strings_limited(&view, &[(0, data.len() as u64)], &mut skipped, MAX_TOTAL, 5);
+    assert_eq!(hits.len(), 5);
+    assert_eq!(skipped, [Reason::DeepBudget]);
+    let mut skipped = Vec::new();
+    let all = region_strings_limited(
+        &view,
+        &[(0, data.len() as u64)],
+        &mut skipped,
+        MAX_TOTAL,
+        64,
+    );
+    assert_eq!(all.len(), 64);
     assert!(skipped.is_empty());
 }
 
@@ -1782,11 +1895,11 @@ fn signatures_out_of_reach_are_reported_instead_of_blanked() {
 }
 
 /// A resource's type, its name if it has one, and its data.
-type Resource<'a> = (&'a [u8; 4], Option<&'a [u8]>, Vec<u8>);
+pub(crate) type Resource<'a> = (&'a [u8; 4], Option<&'a [u8]>, Vec<u8>);
 
 /// A Macintosh resource fork with resource data from 0x100 on and the map
 /// after it. Every type holds one resource, named or not.
-fn resource_fork(resources: &[Resource<'_>]) -> Vec<u8> {
+pub(crate) fn resource_fork(resources: &[Resource<'_>]) -> Vec<u8> {
     let mut data = Vec::new();
     let mut at = Vec::new();
     for (_, _, body) in resources {
@@ -1830,7 +1943,7 @@ fn resource_fork(resources: &[Resource<'_>]) -> Vec<u8> {
 }
 
 /// An AppleDouble file holding empty Finder info and then `fork`.
-fn apple_double(fork: &[u8]) -> Vec<u8> {
+pub(crate) fn apple_double(fork: &[u8]) -> Vec<u8> {
     let mut b = vec![0, 5, 0x16, 7, 0, 2, 0, 0];
     b.resize(24, 0);
     b.extend(2u16.to_be_bytes());
@@ -1842,6 +1955,72 @@ fn apple_double(fork: &[u8]) -> Vec<u8> {
     b.resize(82, 0);
     b.extend_from_slice(fork);
     b
+}
+
+#[test]
+fn a_resource_fork_audits_the_names_it_learned_and_keeps() {
+    let mut list = 2u16.to_be_bytes().to_vec();
+    list.extend(pstr(b"\xa9 2024 North Star Labs"));
+    list.extend(pstr(b"Render ready"));
+    let fork = resource_fork(&[(b"STR#", Some(b"North Star Resource"), list)]);
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("Glow.rsrc");
+    std::fs::write(&path, &fork).unwrap();
+    let report = crate::scan::scan_file_detailed(&path, &crate::parsers::registry()).report;
+    assert_eq!(report.format.as_deref(), Some("rsrc"));
+    let view = crate::scan::WindowedFile::open(&path).unwrap();
+    let plan = crate::edit::deattribute::plan_mode(&report, &view, Mode::Deep);
+    drop(view);
+    let audit = plan.audit.as_ref().expect("a resource fork is audited");
+    assert!(
+        !audit.patterns.is_empty(),
+        "the learned vendor becomes a pattern"
+    );
+    assert!(audit.layout.valid && !audit.layout.linkage.is_empty());
+    let output = crate::edit::deattribute::write_deattributed(
+        &path,
+        report.format.as_deref(),
+        report.size,
+        &plan.targets,
+    )
+    .unwrap();
+    let bytes = std::fs::read(&output).unwrap();
+    assert!(!has(&bytes, b"2024 North Star Labs"));
+    assert!(
+        has(&bytes, b"North Star Resource"),
+        "the resource name stays"
+    );
+    let check = crate::edit::deattribute::verify_plan(
+        &path,
+        &output,
+        report.format.as_deref(),
+        &plan,
+        Mode::Deep,
+    );
+    assert!(
+        !check.ok(crate::edit::deattribute::policy::VerificationPolicy::Strict),
+        "{check:?}"
+    );
+    assert!(
+        check.ok(crate::edit::deattribute::policy::VerificationPolicy::Protected),
+        "{check:?}"
+    );
+    assert!(
+        check
+            .residuals
+            .iter()
+            .any(|r| r.retained.as_deref() == Some("protected linkage")),
+        "{:?}",
+        check.residuals
+    );
+    let verified = crate::edit::deattribute::verify_copy(
+        &path,
+        &output,
+        report.format.as_deref(),
+        &plan.targets,
+        Mode::Deep,
+    );
+    assert!(!verified.ok(), "{verified:?}");
 }
 
 #[test]
@@ -1908,5 +2087,203 @@ fn resource_forks_clean_strings_and_pipl_and_keep_resource_names() {
                 .bytes
                 .is_none()
         );
+    }
+}
+
+#[test]
+fn import_address_tables_are_kept_without_an_iat_directory() {
+    // Regular imports from `pe_fixture` (lookup table 0x840, address table
+    // 0x860) and delay imports in both forms (name table 0x960, address
+    // table 0x970). None of the images has an IAT directory, and each
+    // address table holds a bound slot whose bytes read as an identity.
+    let cases = [
+        ("regular", pe_fixture(0x1234), 0x840usize, 0x860usize),
+        ("rva delay", delay_import_fixture(false), 0x960, 0x970),
+        ("va delay", delay_import_fixture(true), 0x960, 0x970),
+    ];
+    for (label, mut source, lookup, iat) in cases {
+        assert_eq!(u32_of(&source, OPT + 112 + 12 * 8), 0, "{label}: no IAT");
+        put(&mut source, iat, b"NovaFlow");
+        let out = deep("x.dll", &source);
+        assert_eq!(
+            out[lookup..lookup + 16],
+            source[lookup..lookup + 16],
+            "{label}"
+        );
+        assert_eq!(out[iat..iat + 16], source[iat..iat + 16], "{label}");
+        assert!(!has(&out[0x300..0x800], b"NovaFlow"), "{label}: the rest");
+        let before = SliceView::new("before", &source);
+        assert!(pe::imports_unchanged(
+            &before,
+            &SliceView::new("after", &out)
+        ));
+        for slot in [lookup, iat] {
+            let mut copy = source.clone();
+            copy[slot] ^= 0x01;
+            assert!(
+                !pe::imports_unchanged(&before, &SliceView::new("after", &copy)),
+                "{label}: an edit at {slot:#x} must fail verification"
+            );
+        }
+    }
+}
+
+/// Plan `source`, saved as `name`, in `mode` with `options`, write the copy
+/// and verify it. Returns the plan, the copy's bytes and the verdict.
+fn plan_on_disk(
+    name: &str,
+    source: &[u8],
+    mode: Mode,
+    options: &crate::edit::deattribute::policy::Options,
+) -> (
+    crate::edit::deattribute::FilePlan,
+    Vec<u8>,
+    crate::edit::deattribute::Verification,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join(name);
+    std::fs::write(&path, source).unwrap();
+    let report = crate::scan::scan_file_detailed(&path, &crate::parsers::registry()).report;
+    let view = crate::scan::WindowedFile::open(&path).unwrap();
+    let plan = crate::edit::deattribute::plan_with_options(&report, &view, mode, options).unwrap();
+    drop(view);
+    let output = crate::edit::deattribute::write_deattributed(
+        &path,
+        report.format.as_deref(),
+        report.size,
+        &plan.targets,
+    )
+    .unwrap();
+    let bytes = std::fs::read(&output).unwrap();
+    let check = crate::edit::deattribute::verify_plan(
+        &path,
+        &output,
+        report.format.as_deref(),
+        &plan,
+        mode,
+    );
+    (plan, bytes, check)
+}
+
+#[test]
+fn a_rule_naming_a_resource_type_keeps_the_map_and_cleans_the_text() {
+    use crate::edit::deattribute::policy::{Options, Rules, VerificationPolicy};
+    let fork = resource_fork(&[
+        (b"STAR", Some(b"STAR name"), vec![1, 2, 3, 4]),
+        (b"STR ", None, pstr(b"STAR Labs build")),
+    ]);
+    for boundary in ["substring", "identifier"] {
+        let rules: Rules = serde_json::from_str(&format!(
+            r#"{{"version":1,"identities":[{{"id":"publisher","scope":"publisher","names":["STAR"],"encodings":["ascii"],"boundary":"{boundary}"}}]}}"#
+        ))
+        .unwrap();
+        let options = Options {
+            rules: Some(rules),
+            ..Options::default()
+        };
+        for (name, source) in [
+            ("Glow.rsrc", fork.clone()),
+            ("._Glow.dll", apple_double(&fork)),
+        ] {
+            let parsed = crate::parsers::rsrc::parse(&SliceView::new(name, &source)).unwrap();
+            let text = find(&source, b"STAR Labs build");
+            for mode in [Mode::Basic, Mode::Deep] {
+                let label = format!("{name} {mode:?} {boundary}");
+                let (plan, bytes, check) = plan_on_disk(name, &source, mode, &options);
+                assert!(!plan.targets.is_empty(), "{label}: the text is cleaned");
+                for target in &plan.targets {
+                    let r = target.marker.region;
+                    assert!(
+                        r.offset >= text as u64 && r.offset + r.len <= text as u64 + 15,
+                        "{label}: a target at {:#x}+{} is outside the string body",
+                        r.offset,
+                        r.len
+                    );
+                }
+                assert!(!has(&bytes[text..text + 15], b"STAR"), "{label}");
+                // The fork sits at the end of its AppleDouble envelope.
+                let base = source.len() - fork.len();
+                assert_eq!(bytes[..base + 16], source[..base + 16], "{label}: headers");
+                let map = base + 0x100 + u32_of(&fork, 8).swap_bytes() as usize;
+                assert_eq!(bytes[map..], source[map..], "{label}: map");
+                let after = crate::parsers::rsrc::parse(&SliceView::new(name, &bytes)).unwrap();
+                let kinds = |f: &crate::parsers::rsrc::Fork| {
+                    f.resources
+                        .iter()
+                        .map(|r| (r.kind, r.off, r.len, r.name))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(kinds(&after), kinds(&parsed), "{label}");
+                assert!(!check.ok(VerificationPolicy::Strict), "{label}: {check:?}");
+                assert!(
+                    check.ok(VerificationPolicy::Protected),
+                    "{label}: {check:?}"
+                );
+                let kind_at = find(&source, b"STAR\0\0") as u64;
+                assert!(
+                    check.residuals.iter().any(|r| r.offset == kind_at
+                        && r.retained.as_deref() == Some("structural record")),
+                    "{label}: {:?}",
+                    check.residuals
+                );
+            }
+        }
+    }
+}
+
+fn capped(format: &str, name: &str, data: &[u8], max: usize) -> Deep {
+    let view = SliceView::new(name, data);
+    sweep_capped(
+        &crate::model::FileReport {
+            format: Some(format.into()),
+            ..crate::model::FileReport::new(name.into(), data.len() as u64)
+        },
+        &view,
+        &crate::edit::precision::pattern::Limits::default(),
+        max,
+    )
+}
+
+fn incomplete(found: &Deep) -> bool {
+    found.skipped.contains(&Reason::DeepBudget)
+        && found.audit.as_ref().is_some_and(|audit| !audit.complete)
+}
+
+#[test]
+fn the_candidate_cap_counts_resource_strings_exactly() {
+    let mut list = 3u16.to_be_bytes().to_vec();
+    for text in [&b"Glimmer Labs"[..], b"Render ready", b"NovaFlow Glow"] {
+        list.extend(pstr(text));
+    }
+    let fork = resource_fork(&[(b"STR#", None, list)]);
+    // Three strings and no raw scan: three fit, two do not.
+    assert!(!incomplete(&capped("rsrc", "x.rsrc", &fork, 3)));
+    assert!(incomplete(&capped("rsrc", "x.rsrc", &fork, 2)));
+    let double = apple_double(&fork);
+    assert!(!incomplete(&capped("appledouble", "._x", &double, 3)));
+    assert!(incomplete(&capped("appledouble", "._x", &double, 2)));
+}
+
+#[test]
+fn the_candidate_cap_counts_parsed_pe_metadata() {
+    let (resources, _) = rsrc_pe(&[
+        (
+            Res::Id(5),
+            dialog("Glimmer NovaFlow Setup", "Copyright 2024 Glimmer Labs"),
+        ),
+        (
+            Res::Id(11),
+            messages("Glimmer license expired.\r\n", "Copyright Glimmer\r\n"),
+        ),
+    ]);
+    let dotnet = dotnet_pe(&clr_metadata(
+        "Glimmer Labs",
+        "NovaFlow Suite",
+        "Glimmer license check failed",
+    ));
+    for (label, source) in [("resources", resources), (".NET", dotnet)] {
+        assert!(incomplete(&capped("pe", "x.dll", &source, 3)), "{label}");
+        let full = capped("pe", "x.dll", &source, MAX_DEEP_STRINGS);
+        assert!(!incomplete(&full), "{label}: {:?}", full.skipped);
     }
 }

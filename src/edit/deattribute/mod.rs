@@ -352,10 +352,12 @@ pub fn plan_with_options(
     }
     // Non-native container parsers authorize individual metadata fields. Their
     // markers do not make surrounding container bytes available to raw edits.
+    // A resource fork's own parser already names every editable field, so a
+    // finding marker never widens it into the map or the headers.
     if report
         .format
         .as_deref()
-        .is_some_and(|f| !matches!(f, "pe" | "elf" | "macho"))
+        .is_some_and(|f| !matches!(f, "pe" | "elf" | "macho" | "rsrc" | "appledouble"))
     {
         for finding in &report.findings {
             if select(&finding.category, &finding.signature_id).is_some()
@@ -694,14 +696,16 @@ pub fn plan_with_options(
     // Explicit policy wins over inferred text replacements and parser blanks.
     // An exclusion keeps the complete affected edit intact, including any
     // structured record that would otherwise be partially erased.
+    let mut excluded_targets: Vec<(u64, u64)> = Vec::new();
     if !explicit_rewrites.is_empty() || !exclusions.is_empty() {
-        if let Some(audit) = &mut out.audit {
-            for target in &out.targets {
-                let span = crate::edit::precision::pattern::Span {
-                    offset: target.marker.region.offset,
-                    len: target.marker.region.len,
-                };
-                if exclusions.iter().any(|s| s.overlaps(&span)) {
+        for target in &out.targets {
+            let span = crate::edit::precision::pattern::Span {
+                offset: target.marker.region.offset,
+                len: target.marker.region.len,
+            };
+            if exclusions.iter().any(|s| s.overlaps(&span)) {
+                excluded_targets.push((span.offset, span.len));
+                if let Some(audit) = &mut out.audit {
                     audit.layout.excluded.push(span);
                 }
             }
@@ -742,6 +746,7 @@ pub fn plan_with_options(
             ..audit::Audit::default()
         });
     }
+    audit_credit_patterns(view, &mut out, &excluded_targets)?;
     out.targets.sort_by_key(|t| t.marker.region.offset);
     if out.targets.is_empty() {
         return Ok(out);
@@ -1085,7 +1090,7 @@ pub fn verify_plan(
         &again.report,
         &view,
         mode,
-        &plan.configuration.clone().unwrap_or_default(),
+        &plan.configuration.clone().unwrap_or_default().for_output(),
     );
     let Ok(replanned) = replanned else {
         result
@@ -1153,8 +1158,22 @@ pub fn verify_copy(
     };
     planned.targets = targets.to_vec();
     let result = verify_plan(original, output, format, &planned, mode);
-    let residual = result.residuals.first().map(|r| match format {
-        Some("pe") => match r.region.as_str() {
+    let residual = result
+        .residuals
+        .first()
+        .map(|r| residual_label(format, &r.region));
+    Verified {
+        clean: result.ok(policy::VerificationPolicy::Strict),
+        partial: !result.coverage_complete,
+        residual,
+    }
+}
+
+/// The category a verdict names for the first residual left in `region` of
+/// a file in `format`.
+pub(super) fn residual_label(format: Option<&str>, region: &str) -> &'static str {
+    match format {
+        Some("pe") => match region {
             "PE code" => "PE code",
             "PE header" => "PE header",
             "PE overlay" => "PE overlay",
@@ -1163,11 +1182,6 @@ pub fn verify_copy(
         Some("elf") => "ELF data",
         Some("macho") => "Mach-O data",
         _ => "file data",
-    });
-    Verified {
-        clean: result.ok(policy::VerificationPolicy::Strict),
-        partial: !result.coverage_complete,
-        residual,
     }
 }
 
@@ -1181,14 +1195,89 @@ pub fn verify_archive_copy(
 ) -> Verified {
     let (clean, residual) = match kind {
         ArchiveKind::Zip => zip::verify_copy(original, output, mode),
-        ArchiveKind::Tar => (tar::verify_copy(original, output, false, mode), None),
-        ArchiveKind::TarGz => (tar::verify_copy(original, output, true, mode), None),
+        ArchiveKind::Tar => tar::verify_copy(original, output, false, mode),
+        ArchiveKind::TarGz => tar::verify_copy(original, output, true, mode),
     };
     Verified {
         clean,
         partial: false,
         residual,
     }
+}
+
+/// The longest credit whose bytes become an audit pattern.
+const MAX_CREDIT_PATTERN: usize = 4096;
+
+/// Every credit the plan blanks, and every one an exclusion kept, is an
+/// identity the original carried, whatever the mode learned it in. Their
+/// exact bytes join the audit's patterns, so a copy that still holds them
+/// anywhere shows a residual: one the exclusion explains, or one nothing
+/// does. Only readable text of four characters or more qualifies, so a
+/// zeroed timestamp or checksum never matches unrelated bytes.
+fn audit_credit_patterns(
+    view: &dyn FileView,
+    out: &mut FilePlan,
+    excluded: &[(u64, u64)],
+) -> io::Result<()> {
+    let Some(audit) = &mut out.audit else {
+        return Ok(());
+    };
+    let mut spans: Vec<(u64, u64)> = excluded.to_vec();
+    spans.extend(
+        out.targets
+            .iter()
+            .filter(|t| t.replacement.is_none())
+            .map(|t| (t.marker.region.offset, t.marker.region.len)),
+    );
+    spans.sort_unstable();
+    spans.dedup();
+    for (offset, len) in spans {
+        let Ok(len) = usize::try_from(len) else {
+            continue;
+        };
+        if len == 0 || len > MAX_CREDIT_PATTERN {
+            continue;
+        }
+        let bytes = crate::edit::precision::pattern::read_exact(view, offset, len)?;
+        if !readable_credit(&bytes) {
+            continue;
+        }
+        let value = fsio::to_hex(&bytes);
+        let known = audit.patterns.iter().any(|p| {
+            matches!(p, crate::edit::precision::pattern::Pattern::Hex { value: v } if *v == value)
+        });
+        if !known {
+            audit
+                .patterns
+                .push(crate::edit::precision::pattern::Pattern::Hex { value });
+        }
+    }
+    Ok(())
+}
+
+/// Whether `bytes` read as text of at least four characters with no control
+/// characters, as UTF-8 or as UTF-16 in either byte order. Terminators are
+/// trimmed by whole units, so a UTF-16 character whose high or low byte is
+/// zero, and the two-byte terminator after it, are never split.
+fn readable_credit(bytes: &[u8]) -> bool {
+    use crate::edit::precision::pattern::Encoding;
+    let readable = |text: &str| text.chars().count() >= 4 && !text.chars().any(char::is_control);
+    let utf8 = &bytes[..bytes.iter().rposition(|&b| b != 0).map_or(0, |i| i + 1)];
+    if std::str::from_utf8(utf8).is_ok_and(readable) {
+        return true;
+    }
+    if !bytes.len().is_multiple_of(2) {
+        return false;
+    }
+    let units = bytes.as_chunks::<2>().0;
+    let end = units
+        .iter()
+        .rposition(|u| *u != [0, 0])
+        .map_or(0, |i| i + 1);
+    let trimmed = &bytes[..end * 2];
+    [Encoding::Utf16le, Encoding::Utf16be]
+        .into_iter()
+        .any(|encoding| encoding.decode(trimmed).is_some_and(|text| readable(&text)))
 }
 
 /// Stream both files and compare, with each target's new bytes laid over the
@@ -1367,6 +1456,35 @@ mod tests {
 
     fn named(p: &str) -> PathBuf {
         deattributed_name(Path::new(p))
+    }
+
+    #[test]
+    fn utf16_credits_are_read_by_whole_units_in_either_byte_order() {
+        let le = |text: &str| -> Vec<u8> {
+            text.encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_le_bytes)
+                .collect()
+        };
+        let be = |text: &str| -> Vec<u8> {
+            text.encode_utf16()
+                .chain([0])
+                .flat_map(u16::to_be_bytes)
+                .collect()
+        };
+        // `r` has a zero high byte, `\u{100}` a zero low byte, and each is
+        // followed by its two-byte terminator.
+        for text in ["North Star", "North Sta\u{100}"] {
+            assert!(readable_credit(&le(text)), "{text:?} LE");
+            assert!(readable_credit(&be(text)), "{text:?} BE");
+        }
+        assert!(readable_credit(b"North Star\0\0"), "UTF-8 still reads");
+        assert!(!readable_credit(&le("abc")), "too short");
+        assert!(
+            !readable_credit(&[b'N', 0, b'o', 0, b'r', 0, b't', 0, b'h']),
+            "half a character"
+        );
+        assert!(!readable_credit(&[0; 8]), "a zeroed field");
     }
 
     #[test]

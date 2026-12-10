@@ -17,7 +17,7 @@
   <a href="#exit-codes">Exit codes</a>
 </p>
 
-<p align="center"><img src="assets/preview.svg" width="960" alt="The meownary interactive view after a scan of 16 files, while a deattribute writes its copies: under the summary, an activity line reads Writing copies 5 of 5 with a thin rainbow progress bar and the archive being rebuilt. Left: the downloads folder, its subfolders first, each with a severity dot, its file count and a finding count, then its files with their detected type. Right: the five findings of the highlighted executable, each with severity, title, confidence and signature id, removable ones tagged and one picked. Under them a peek box for the highlighted finding: kind tamper: appended data, action cut the file at 0x9c400, verdict warn, truncating may remove an appended code signature. Footer: key hints including d scrub and a deattribute, and 1 selected."></p>
+<p align="center"><img src="assets/preview.svg" width="960" alt="The meownary interactive view after a scan of 16 files, while a deattribute writes its copies. Header: the wordmark and the folder name, with 12 removable, 1 alert, 1 warn and 11 notice at the right, then an activity line reading Writing copies 5 of 5 with a thin rainbow progress bar and the archive being rebuilt. Left: the downloads folder, its subfolders first behind a folder glyph with their file counts, a blank row, then its files with a severity dot, their detected type and a finding count. Right: the five findings of the highlighted executable under warn, notice and info headers, one line each with the title, the signature id and a star on the removable ones, one picked. Under them a peek for the highlighted finding: warn, moderate confidence, pe.overlay, kind tamper: appended data, action cut the file at 0x9c400, verdict warn, truncating may remove an appended code signature. Footer: space select, then enter detail, tab files, ? keys, and 1 selected."></p>
 
 ## What it does
 
@@ -145,10 +145,10 @@ inspect and test the copy before using it.
 
 | Format | Deep also changes |
 |---|---|
-| PE | recognized identity bytes in data and code sections and the overlay past them, including RTTI, exports, URLs, registry keys and licensing strings; parsed import DLL/function names and thunk tables stay byte-exact; string table, dialog and message table resources; the .NET `#US` heap and assembly attribution; Adobe plug-in property lists named `PiPL` or `PIPL`, with neutral effect names and same-length match ids of at least three characters; the export directory's DLL name, rewritten to a neutral same-length `module` name; build and debug stamps, PDB paths, and the Authenticode directory, cleared so the copy is unsigned |
+| PE | recognized identity bytes in data and code sections and the overlay past them, including RTTI, exports, URLs, registry keys and licensing strings; parsed import DLL/function names and the lookup and address tables stay byte-exact; string table, dialog and message table resources; the .NET `#US` heap and assembly attribution; Adobe plug-in property lists named `PiPL` or `PIPL`, with neutral effect names and same-length match ids of at least three characters; the export directory's DLL name, rewritten to a neutral same-length `module` name; build and debug stamps, PDB paths, and the Authenticode directory, cleared so the copy is unsigned |
 | ELF | strings in `.rodata`, `.data`, `.comment`, `.debug_str` and `.debug_line_str` |
 | Mach-O | strings in `__TEXT` `__cstring`, `__const`, `__ustring` and `__oslogstring`, and `__DATA` `__const` and `__data`; the source and object file paths of debug stabs; the embedded code signature, blanked with `LC_CODE_SIGNATURE` emptied so the copy is cleanly unsigned |
-| Resource fork | `STR ` and `STR#` strings and PiPL properties, in a raw Macintosh resource fork or an AppleDouble `._` file |
+| Resource fork | `STR ` and `STR#` strings and PiPL text, in a raw Macintosh resource fork or an AppleDouble `._` file; every other byte stays |
 | Plain text | patch credits, copyright marks and build paths, filled with spaces up to the end of their line or quoted value, so quotes, tags and newlines stay put |
 | Anything else | patch credits, copyright marks and build paths in NUL-terminated strings, only where the bytes around them do not look compressed or encrypted |
 
@@ -163,13 +163,17 @@ break code and host linkage.
 
 Deep never touches:
 
-- PE structural fields such as import and export address arrays, parsed import
-  names and thunk tables, relocations, load config, and resource directory offsets;
+- PE structural fields such as export address arrays, parsed import names,
+  the lookup and address tables of regular and delay imports (in either
+  delay descriptor form, with or without an IAT directory), relocations, load
+  config, and resource directory offsets;
 - ELF `.dynstr`, `.symtab`, `.dynamic`, notes, unwind data or Go build info;
 - Mach-O symbol names, `__LINKEDIT` data besides stab paths and the code
   signature, Objective-C class and selector names, or a section holding
   instructions;
-- the names of resources in a resource fork, which the host looks up;
+- a resource fork's header, map, type list, resource types, IDs, reference
+  records and names (which the host looks up), resource bodies other than
+  string and PiPL text, or the AppleDouble envelope;
 - URLs and registry keys outside PE files.
 
 Outside PE deep mode and the structures above, a string is swept only when it stands alone:
@@ -205,10 +209,23 @@ success means the selected policy was satisfied. Retained names remain in the
 output. Failed verification prevents publication of the staged copy.
 
 Both policies audit identities learned from the original. Removing the source
-of an identity cannot make the verifier forget it. PE checks also compare parsed
-imports and thunk records against the original. Malformed PE layouts are refused.
-The existing `clean <path> --deattribute` command and the interactive view retain
-their folder and archive workflows and report incomplete verification as exit 75.
+of an identity cannot make the verifier forget it: every credit the plan blanks,
+and every one an exclusion keeps, joins the audit as its exact bytes, in normal
+mode as well as deep. A credit counts when it reads as text of four characters
+or more as UTF-8 or as UTF-16 in either byte order; UTF-16 is trimmed by whole
+two-byte units, so a character and its terminator are never split. A learned name kept on purpose, in an import name, a
+resource name or an excluded span, is a retained residual: `protected` passes
+and names the reason, `strict` fails. PE checks also compare parsed imports, both
+lookup and address tables, against the original, delay imports in either
+descriptor form included, so an edit to either table fails verification.
+Malformed PE layouts are refused. A resource fork's layout keeps its map and
+types in normal mode too, so a rule naming a type code such as `STAR` cleans
+string text and reports the type code as a retained `structural record`.
+Every entry of a ZIP, tar or tar.gz copy gets the checks and audit it would get
+as a file on its own, whatever its format, so a resource fork that fails
+`strict` alone fails the same way inside any of the three. The existing `clean <path> --deattribute` command
+and the interactive view retain their folder and archive workflows, judge with
+`strict`, and report incomplete verification as exit 75.
 
 Supply `--rules identities.json` to add identities without changing source code:
 
@@ -240,10 +257,15 @@ them. Compound names stay intact instead of turning each short word into a rule.
 Raw UTF-16 discovery requires endian evidence; declared encodings and exact rules
 can match Unicode directly, including surrogate pairs.
 
-Optional `files` globs match the normalized logical input path, using `/` even
-on Windows. Optional `regions` globs match labels from `inspect`, such as
-`PE data` or `PE resource`. Globs support case-sensitive `*` and `?`.
-`expected_matches` checks distinct selected byte ranges before editing.
+Optional `files` globs match the input path as it was given, normalized the
+same way when planning, applying and verifying: `\` becomes `/`, and `.`
+segments and repeated separators are dropped, so `bin/file.dll`,
+`./bin/file.dll` and `bin\file.dll` all match `bin/*.dll`. `..` is kept as
+typed. A saved plan keeps that path, so `apply` and `verify` match the same way
+from any folder. Optional `regions` globs match labels from `inspect`, such as `PE data`
+or `PE resource`. Globs support case-sensitive `*` and `?`. `expected_matches`
+checks distinct selected byte ranges in the input before editing; the cleaned
+output is judged by the audit, not by the count.
 A `replacement` must fit the original encoded field; shorter replacements need
 an explicit one-character `pad`. Omitting it blanks with encoded spaces.
 Conflicting explicit replacements are refused. Exclusions retain an entire
@@ -251,8 +273,11 @@ planned edit when it overlaps the selected bytes, so structural rewrites are
 not partially applied. Explicit rules retain the engine's structural protections.
 
 `--max-scan` defaults to 1,073,741,824 bytes per streaming pass and `--max-matches`
-to 100,000. An incomplete rules or exclusion scan refuses editing. Reports
-distinguish unexplored ranges from explained residuals. `--details` can expose
+to 100,000. A deep sweep keeps at most 500,000 string candidates, counting raw strings and
+parsed metadata alike (exports, resource strings, dialogs, message tables,
+manifests, PiPL lists and .NET user strings), and reports incomplete coverage
+past that. An incomplete rules or exclusion scan
+refuses editing. Reports distinguish unexplored ranges from explained residuals. `--details` can expose
 identity text and audit patterns; ordinary reports omit those values.
 `--plan-out` alone saves a plan without applying it; `--dry-run` performs no
 binary write and can still save a requested plan. `--output` applies to a copy.
@@ -712,32 +737,52 @@ picker's last five picks, written only when you pick something in the picker.
 `meownary <path>` opens a terminal view over a streaming scan, one folder at
 a time; `meownary` alone opens a picker first.
 
-<p align="center"><img src="assets/picker.svg" width="960" alt="The meownary picker browsing Downloads: the wordmark, one line saying nothing is changed until you confirm an action, the folder's path, a pinned Scan this folder row with its file count still counting, then the subfolders with their counts and the files with their sizes. Footer: up/dn move, enter open, left up, s scan here, / filter, ? keys, esc quit."></p>
+<p align="center"><img src="assets/picker.svg" width="960" alt="The meownary picker browsing Downloads: the wordmark, one line saying nothing is changed until you confirm an action, the folder's path, a pinned row reading s Scan this folder with its file count still counting, then the subfolders behind a folder glyph with their counts, a blank row, the files with their sizes, and under them a numbered jump group of places: Desktop, Documents and Pictures. Footer: s scan here, then up/dn move, enter open, left up, / filter, ? keys, esc quit."></p>
 
 - **Picker**: browse with the arrows or `j` and `k`; `enter` or `right` opens
   a folder or scans a file, `left` or `backspace` goes up, and `s` scans the
   folder you are in. `/` filters the folder, or takes a typed path, and a
   pasted path jumps there. Recent picks come first, then common folders,
-  drives and home. Folders show their file counts as they are counted, and
-  the picker asks before scanning a whole home folder, the folder that holds
-  every user's home, or a drive, with the count so far.
+  drives and home; inside a folder they wait under its rows as a numbered
+  jump group when there is room, and a digit opens one. Rows use the view's
+  glyphs: `▸` a folder, `·` a file, `→` a link, `○` a cloud-only file, `↺` a
+  recent pick, with a blank row between the subfolders and the files.
+  Folders show their file counts as they are counted, and the picker asks
+  before scanning a whole home folder, the folder that holds every user's
+  home, or a drive, with the count so far.
 - **Reopen**: `o` brings the picker back over the view, at the folder you are
   in; `esc` returns to the view unchanged.
-- **Folders**: the files pane shows one folder: its subfolders first, then its
-  files. Rows stay put while the scan fills them in; a folder being scanned
-  shows its own progress bar, then its file count and findings. `enter` or
-  `right` opens a folder, `left` or `backspace` goes up, and the highlighted
-  folder's summary fills the findings pane. `space` picks a folder, and `d`
-  or `a` on a folder covers every file under it; delete works on files only.
+- **Header**: the wordmark and the scanned folder, with the removable count
+  and the alert, warn and notice counts at the right; under them the work
+  that is running, the latest message, the scan's progress, or its summary.
+- **Folders**: the files pane shows one folder: its subfolders first behind a
+  `▸`, then its files behind a severity dot. Rows stay put while the scan
+  fills them in; a folder being scanned shows its own progress bar, then its
+  file count and findings. `enter` or `right` opens a folder, `left` or
+  `backspace` goes up, and the highlighted folder's summary fills the
+  findings pane. `space` picks a folder, and `d` or `a` on a folder covers
+  every file under it; delete works on files only.
+- **Findings**: grouped under a header per severity, worst first, one line
+  each: the title, the signature id when both fit, and a `*` on a finding
+  with a removable marker, as `scan` prints it; weak findings are dim. The
+  peek under the list names the highlighted finding's severity, confidence
+  and id, what it is, what `d` would do, and the verdict. `+` marks a pick.
 - **Progress**: scans, plans, copies, scrubs, deletes and undo run in the
   background with a thin progress bar on the header, naming the file being
   worked on. The bar flows in the wordmark's rainbow, and a sheen in the same
   colors runs over the file in progress, or over the whole bar until there is
   something to count. `esc` stops after the current file; undo runs to the
-  end.
+  end. The status line that follows says how long the work took.
+- **Verdicts**: a deattributed copy that did not verify clean carries an
+  `unverified` chip, and the peek names the section that still holds
+  attribution. Skipped files are summed up by reason, and a partly read file
+  says why. A status line opens with `✓` or `✗` when its outcome matters.
 - **Saved marks**: a file you scrub gets a `scrubbed` chip in the list. After
   deattribute, the original gets a `deattributed` chip and its copy a `copy`
-  chip. The status line names what was saved.
+  chip; a chip shrinks to `✓` when the name needs the room. The status line
+  names what was saved.
+- **Footer**: the keys that act come first, then after a dot the keys that
+  move or show; `?` opens the full key sheet.
 
 | | `d` scrub | `a` deattribute, `A` deep | `D` or `x` delete |
 |---|---|---|---|
@@ -753,8 +798,9 @@ a time; `meownary` alone opens a picker first.
 - **Force**: for scrub and delete the confirm stands in for `--force`;
   deattribute never forces.
 - **Deep**: `A` deattributes like `a`, in deep mode, the way `--deep` does.
-- **Undo**: `u` reverts the newest scrub or delete group, a `clean` run
-  included.
+- **Undo**: `u` lists the newest scrub or delete group, a `clean` run
+  included, with each file, what undo does to it and when the edit was made;
+  `y` reverts it.
 - **Editor**: `e` opens the highlighted file in `$VISUAL` or `$EDITOR`, else
   `notepad` on Windows and `vi` elsewhere. A change is journaled like a scrub.
 - **Browse**: `enter` opens a finding's detail with the bytes around it, `b`
@@ -762,12 +808,10 @@ a time; `meownary` alone opens a picker first.
   signature id or title. `tab` switches panes, and `left` goes back from the
   findings to the files.
 
-<details>
-<summary>Key reference</summary>
+The `?` sheet lists every key:
 
-<p align="center"><img src="assets/keys.svg" width="960" alt="The meownary key reference, the ? sheet, drawn over the dimmed interactive view. Move: up/dn or j/k move, pgup/pgdn page, home/end or g/G top or bottom, enter or right/l open, left/h or backspace up a folder, tab switch pane, esc back. Act: space select, d scrub markers, a deattribute, A deep deattribute, D or x delete file, e open in editor, u undo last. View: o open file or folder, b buckets, / filter, ? keys, q or ctrl+c quit. Prompts: y confirm, n or esc cancel or clear, enter keep the filter, backspace erase. Press any key to close."></p>
+<p align="center"><img src="assets/keys.svg" width="960" alt="The meownary key reference, the ? sheet, drawn over the dimmed interactive view with its grouped findings. Move: up/dn or j/k move, pgup/pgdn page, home/end or g/G top or bottom, enter or right/l open, left/h or backspace up a folder, tab switch pane, esc back. Act: space select, d scrub markers, a deattribute, A deep deattribute, D or x delete file, e open in editor, u undo last. View: o open file or folder, b buckets, / filter, ? keys, q or ctrl+c quit. Prompts: y confirm, n or esc cancel or clear, enter keep the filter, backspace erase. Press any key to close."></p>
 
-</details>
 
 ## JSON output
 

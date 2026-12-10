@@ -224,6 +224,7 @@ pub const PICKER_HELP: &[(&str, &[Hint])] = &[
             h("left h backspace", "up a folder"),
             h("s", "scan this folder"),
             h("~", "home folder"),
+            h("1-9", "jump to a place"),
         ],
     ),
     (
@@ -266,6 +267,7 @@ pub const PICKER_KEYS: &[&str] = &[
     "backspace",
     "s",
     "~",
+    "1-9",
     "/",
     "tab",
     "ctrl+u",
@@ -307,6 +309,21 @@ pub fn help_groups(ctx: &str) -> &'static [(&'static str, &'static [Hint])] {
     } else {
         HELP_GROUPS
     }
+}
+
+/// Whether a hint acts on files or findings (scrub, deattribute, delete,
+/// select, confirm, undo, edit, scan, stop) rather than moving or showing.
+/// The footer leads with these.
+pub fn is_action(h: &Hint) -> bool {
+    if h.key == "esc" {
+        return h.label == "stop";
+    }
+    hint_names(h.key).iter().any(|n| {
+        matches!(
+            *n,
+            "d" | "a" | "A" | "D" | "x" | "space" | "y" | "n" | "u" | "e" | "s"
+        )
+    })
 }
 
 /// The key names a hint lists.

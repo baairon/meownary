@@ -93,6 +93,39 @@ pub struct Options {
     pub verification: VerificationPolicy,
 }
 
+impl Options {
+    /// The same options for planning against a cleaned output: a rule's
+    /// `expected_matches` counts the input's matches, so on the output it
+    /// is dropped and the audit judges what remains.
+    pub fn for_output(&self) -> Self {
+        let mut out = self.clone();
+        if let Some(rules) = &mut out.rules {
+            for identity in &mut rules.identities {
+                identity.expected_matches = None;
+            }
+        }
+        out
+    }
+}
+
+/// A path the way `files` globs see it, the same at planning, applying and
+/// verifying: `/` separators, no `.` segments and no repeated separators.
+/// `..` stays as written, since resolving it would need the file system.
+pub fn logical_path(path: &std::path::Path) -> String {
+    let text = path.to_string_lossy().replace('\\', "/");
+    let absolute = text.starts_with('/');
+    let parts: Vec<&str> = text
+        .split('/')
+        .filter(|part| !part.is_empty() && *part != ".")
+        .collect();
+    let joined = parts.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else {
+        joined
+    }
+}
+
 /// Simple case-sensitive `*`/`?` globs over the normalized logical path.
 /// No regex, shell expansion, or platform-dependent path interpretation.
 pub fn glob(pattern: &str, value: &str) -> bool {
@@ -179,7 +212,7 @@ impl Rules {
                 offset: m.offset,
                 len: m.len,
             }));
-        let path = view.path().to_string_lossy().replace('\\', "/");
+        let path = logical_path(view.path());
         let mut audit = Audit {
             layout,
             limits: limits.clone(),
@@ -369,6 +402,34 @@ mod tests {
     }
 
     #[test]
+    fn every_spelling_of_a_relative_path_names_the_same_file() {
+        for spelling in [
+            "bin/file.dll",
+            "./bin/file.dll",
+            ".//bin/./file.dll",
+            "bin\\file.dll",
+            ".\\bin\\file.dll",
+        ] {
+            assert_eq!(
+                logical_path(std::path::Path::new(spelling)),
+                "bin/file.dll",
+                "{spelling}"
+            );
+        }
+        assert_eq!(logical_path(std::path::Path::new("../bin/x")), "../bin/x");
+        assert_eq!(logical_path(std::path::Path::new("/opt//x")), "/opt/x");
+        // A selector matches every spelling the same way.
+        let rules: Rules = serde_json::from_str(r#"{"version":1,"identities":[{"id":"publisher","scope":"publisher","names":["North"],"encodings":["ascii"],"files":["bin/*.dll"]}]}"#).unwrap();
+        for spelling in ["bin/file.dll", "./bin/file.dll", "bin\\file.dll"] {
+            let view = MemView::new(spelling, b"North".to_vec());
+            let plan = rules
+                .plan(&view, raw_layout(view.size()), &Limits::default())
+                .unwrap();
+            assert_eq!(plan.matches, 1, "{spelling}");
+        }
+    }
+
+    #[test]
     fn nested_conflicting_replacements_are_refused() {
         let view = MemView::new("sample.bin", b"ABCDEFGH".to_vec());
         let rules: Rules = serde_json::from_str(r#"{"version":1,"identities":[{"id":"whole","scope":"product","names":["ABCDEFGH"],"encodings":["ascii"],"boundary":"substring","replacement":"12345678"},{"id":"inner","scope":"product","names":["BC"],"encodings":["ascii"],"boundary":"substring","replacement":"23"},{"id":"conflict","scope":"product","names":["FG"],"encodings":["ascii"],"boundary":"substring","replacement":"00"}]}"#).unwrap();
@@ -376,6 +437,25 @@ mod tests {
             rules
                 .plan(&view, raw_layout(view.size()), &Limits::default())
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn output_options_drop_the_match_count_and_nothing_else() {
+        let rules: Rules = serde_json::from_str(r#"{"version":1,"identities":[{"id":"publisher","scope":"publisher","names":["North"],"encodings":["ascii"],"expected_matches":1}],"exclusions":[{"kind":"text","value":"keep"}]}"#).unwrap();
+        let options = Options {
+            rules: Some(rules),
+            ..Options::default()
+        };
+        let output = options.for_output();
+        let rules = output.rules.as_ref().unwrap();
+        assert_eq!(rules.identities[0].expected_matches, None);
+        assert_eq!(rules.identities[0].names, ["North"]);
+        assert_eq!(rules.exclusions.len(), 1);
+        assert_eq!(
+            options.rules.as_ref().unwrap().identities[0].expected_matches,
+            Some(1),
+            "the input's options are untouched"
         );
     }
 
