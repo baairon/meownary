@@ -11,6 +11,7 @@ meownary rather than change it, read [docs/agents.md](docs/agents.md).
 | [docs/agents.md](docs/agents.md) | driving the CLI from scripts and agents: options per command, events, errors, workflows |
 | [docs/schemas/](docs/schemas) | JSON Schemas for plans, rules, specs and precision events |
 | [SECURITY.md](SECURITY.md) | how to report vulnerabilities |
+| [docs/release-notes/](docs/release-notes) | the published notes for each release |
 | `HELP_TEXT` in `src/cli/args.rs`, `HELP` in `src/cli/precision.rs` | `--help` output |
 
 The schema files are compiled into the binary with `include_str!` and printed by
@@ -101,6 +102,8 @@ cargo package --locked --allow-dirty --no-verify
 ## Writing conventions
 
 - Commits use Conventional Commits.
+- Release notes for a version go in `docs/release-notes/<version>.md`;
+  `release.yml` publishes that file, or the CHANGELOG section when it is missing.
 - Docs and comments avoid em and en dashes; use commas, colons or parentheses.
 - Test fixtures use invented names such as `North Star Labs`, never real
   vendors, people or libraries.

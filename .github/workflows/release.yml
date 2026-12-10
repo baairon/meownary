@@ -138,6 +138,12 @@ jobs:
       - name: Release notes
         run: |
           set -euo pipefail
+          # Hand-written notes win; the CHANGELOG section is the fallback.
+          if [ -s "docs/release-notes/$VERSION.md" ]; then
+            cp "docs/release-notes/$VERSION.md" notes.md
+            cat notes.md
+            exit 0
+          fi
           awk -v v="$VERSION" '
             index($0, "## [" v "]") == 1 { on = 1; next }
             on && /^## \[/ { exit }
